@@ -5,3 +5,15 @@ data/index/*
 !data/index/.gitkeep
 all_documents
 .idea
+.venv/
+.milvus_data/
+.qdrant_data/
+data/lora/
+models/
+markdown/
+markdown_docs/
+eval_results/*
+!eval_results/20261213_213530_016d78c1.summary.json
+!eval_results/20261213_213530_016d78c1.harness.md
+!eval_results/20261216_181601_d14fd59e.summary.json
+!eval_results/20261216_181601_d14fd59e.harness.md

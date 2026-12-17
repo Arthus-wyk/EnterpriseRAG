@@ -2,7 +2,7 @@ import re
 from pathlib import Path
 import matplotlib.pyplot as plt
 
-from src.rag_system.loader import load_documents
+from src.rag_system.ingestion.loader import load_documents
 
 
 def count_words(text: str) -> int:

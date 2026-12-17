@@ -1,76 +1,41 @@
-﻿import json
+import json
 from urllib import error, request
 
-from .config import CONFIG, normalize_model_provider
-from .http_client import urlopen_with_provider_limits
-from .splitter import Chunk
+from ..config import CONFIG, normalize_model_provider
+from ..http_client import urlopen_with_provider_limits
+from ..models import Chunk
 
 SYSTEM_PROMPT = """You are an enterprise RAG answer generator.
 Answer the question using only the retrieved context.
 If the context does not contain enough evidence, say that the answer is not available in the retrieved context.
 Be concise, factual, and include exact names, numbers, and limits when present.
 """
-QUERY_REWRITE_SYSTEM_PROMPT = """
-You rewrite user questions into search queries for an enterprise RAG system.
-
-The document corpus is primarily English. Produce exactly two English queries:
-
-1. keyword_query:
-   A compact lexical query for BM25. Keep important entities, product names,
-   identifiers, flags, file paths, error messages, versions, numbers, limits,
-   and quoted strings. Add only directly implied synonyms.
-
-2. semantic_query:
-   A clear, standalone paraphrase for vector search. Preserve the original
-   intent, constraints, entities, and requested details.
-
-Rules:
-- Do not answer the question.
-- Do not invent names, identifiers, facts, or constraints.
-- Remove conversational filler.
-- Preserve exact technical tokens whenever possible.
-- Return valid JSON only, without Markdown or explanation.
-- Use this exact schema:
-  {"keyword_query": "...", "semantic_query": "..."}
+QUERY_REWRITE_SYSTEM_PROMPT = """Generate two distinct English search queries for the same question.
+Use different wording: standard terminology, directly implied synonyms, or concrete scenario terms.
+Preserve identifiers and constraints. Do not invent facts or answer the question.
+Do not repeat the original question. Return only a JSON object with a queries array.
 """.strip()
 
 QUERY_REWRITE_SCHEMA = {
     "type": "object",
     "properties": {
-        "keyword_query": {
-            "type": "string",
-            "minLength": 1,
-        },
-        "semantic_query": {
-            "type": "string",
-            "minLength": 1,
-        },
+        "queries": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2},
     },
-    "required": [
-        "keyword_query",
-        "semantic_query",
-    ],
+    "required": ["queries"],
     "additionalProperties": False,
 }
-
-
-def build_query_rewrite_prompt(question: str) -> str:
-    return f"""Rewrite this question for retrieval:
-
-{question}
-"""
 
 
 class Generator:
     def __init__(
             self,
-            model: str = CONFIG.ollama_llm_model,
+            model: str | None = None,
             base_url: str | None = None,
             api_key: str | None = None,
             provider: str | None = None,
     ) -> None:
-        self.provider = normalize_model_provider(provider or CONFIG.model_provider)
-        self.model = self._normalize_model_for_provider(model)
+        self.provider = normalize_model_provider(provider or CONFIG.llm_provider)
+        self.model = self._normalize_model_for_provider(model or CONFIG.llm_model)
         self.base_url = (base_url or self._default_base_url()).rstrip("/")
         self.api_key = self._default_api_key() if api_key is None else api_key
 
@@ -86,6 +51,9 @@ class Generator:
             system_prompt: str = SYSTEM_PROMPT,
             response_format: dict | str | None = None,
     ) -> str:
+        if self.provider == "openai":
+            return self._generate_openai(prompt, system_prompt, response_format)
+
         request_body = {
             "model": self.model,
             "prompt": prompt,
@@ -112,7 +80,7 @@ class Generator:
             with urlopen_with_provider_limits(
                     req,
                     provider=self.provider,
-                    timeout=CONFIG.ollama_timeout_seconds,
+                    timeout=CONFIG.llm_timeout_seconds,
             ) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except error.HTTPError as exc:
@@ -122,7 +90,7 @@ class Generator:
                 f"Ollama generation request failed with HTTP {exc.code}. "
                 f"Provider: {self.provider}. Model: {self.model}. Details: {details}{hint}"
             ) from exc
-        except error.URLError as exc:
+        except (error.URLError, TimeoutError) as exc:
             raise RuntimeError(
                 f"Could not connect to {self.provider} for answer generation. Check "
                 f"the configured URL ({self.base_url}) and model ({self.model})."
@@ -134,48 +102,52 @@ class Generator:
 
         return answer.strip()
 
-    def rewrite_queries(self, question: str) -> dict[str, str]:
-        fallback = {
-            "keyword_query": question,
-            "semantic_query": question,
-        }
-        prompt = (
-            "Rewrite the question contained in this JSON object.\n"
-            f"Required output schema:\n"
-            f"{json.dumps(QUERY_REWRITE_SCHEMA)}\n"
-            f"Input:\n"
-            f"{json.dumps({'question': question}, ensure_ascii=False)}"
-        )
-
+    def _generate_openai(self, prompt: str, system_prompt: str, response_format: dict | str | None) -> str:
+        body = {"model": self.model, "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ], "temperature": 0}
+        if response_format is not None:
+            body["response_format"] = {"type": "json_object"}
+        req = request.Request(f"{self.base_url}/chat/completions", data=json.dumps(body).encode("utf-8"), headers=self._headers())
         try:
-            response = self._generate_with_ollama(
-                prompt,
-                system_prompt=QUERY_REWRITE_SYSTEM_PROMPT,
-                response_format=QUERY_REWRITE_SCHEMA,
-            )
+            with urlopen_with_provider_limits(req, provider=self.provider, timeout=CONFIG.llm_timeout_seconds) as response:
+                answer = json.load(response)["choices"][0]["message"]["content"]
+            if not isinstance(answer, str):
+                raise ValueError("Expected text content")
+            return answer.strip()
+        except (error.URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError(f"OpenAI-compatible generation failed for {self.model} at {self.base_url}.") from exc
+
+    def rewrite_queries(self, question: str) -> list[str]:
+        prompt = (
+            f"Required output schema: {json.dumps(QUERY_REWRITE_SCHEMA)}\n"
+            f"Input: {json.dumps({'question': question}, ensure_ascii=False)}"
+        )
+        response = self._generate_with_ollama(
+            prompt,
+            system_prompt=QUERY_REWRITE_SYSTEM_PROMPT,
+            response_format=QUERY_REWRITE_SCHEMA,
+        )
+        try:
             payload = json.loads(response)
-
-            if not isinstance(payload, dict):
-                raise ValueError("Response must be a JSON object")
-
-            if set(payload) != {"keyword_query", "semantic_query"}:
-                raise ValueError(f"Unexpected fields: {set(payload)}")
-
-            keyword_query = payload.get("keyword_query")
-            semantic_query = payload.get("semantic_query")
-
-            if not isinstance(keyword_query, str) or not keyword_query.strip():
-                raise ValueError("keyword_query must be a non-empty string")
-            if not isinstance(semantic_query, str) or not semantic_query.strip():
-                raise ValueError("semantic_query must be a non-empty string")
-
-            return {
-                "keyword_query": keyword_query.strip(),
-                "semantic_query": semantic_query.strip(),
-            }
-        except (RuntimeError, json.JSONDecodeError, KeyError, ValueError) as exc:
-            print(f"[rewrite] invalid response, using original question: {exc}")
-            return fallback
+            queries = payload.get("queries") if isinstance(payload, dict) else None
+            if not isinstance(queries, list):
+                raise ValueError("Expected a queries list")
+            seen = {" ".join(question.casefold().split())}
+            variants = []
+            for query in queries:
+                if not isinstance(query, str):
+                    raise ValueError("Each query must be text")
+                key = " ".join(query.casefold().split())
+                if key and key not in seen:
+                    seen.add(key)
+                    variants.append(query.strip())
+                    if len(variants) == 2:
+                        break
+            return variants
+        except ValueError as exc:
+            raise RuntimeError(f"Query rewriting failed: {exc}") from exc
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -185,16 +157,14 @@ class Generator:
         return headers
 
     def _default_base_url(self) -> str:
+        if CONFIG.llm_base_url:
+            return CONFIG.llm_base_url
         if self.provider == "ollama_cloud":
-            return CONFIG.ollama_cloud_base_url
-
-        return CONFIG.ollama_base_url
+            return "https://ollama.com"
+        return "http://localhost:11434"
 
     def _default_api_key(self) -> str:
-        if self.provider == "ollama_cloud":
-            return CONFIG.ollama_cloud_api_key
-
-        return CONFIG.ollama_api_key
+        return CONFIG.llm_api_key
 
     def _normalize_model_for_provider(self, model: str) -> str:
         if self.provider != "ollama_cloud":

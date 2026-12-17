@@ -1,9 +1,9 @@
 import argparse
 
-from src.rag_system.reranker import BGEReranker
-from .config import CONFIG
+from ..config import CONFIG
+from ..retrieval.reranker import BGEReranker
+from ..retrieval.retriever import Retriever
 from .generator import Generator
-from .retriever import Retriever
 
 
 def main() -> None:
@@ -15,7 +15,10 @@ def main() -> None:
     retriever = Retriever()
     reranker = BGEReranker() if CONFIG.rerank_enabled else None
 
-    candidates = retriever.search(args.question, rewrite_question)
+    candidates = retriever.search_with_stages(
+        query=args.question,
+        query_variants=rewrite_question,
+    ).candidates
     contexts = (
         reranker.rerank(args.question, candidates, top_k=CONFIG.context_top_k)
         if CONFIG.rerank_enabled and reranker is not None
